@@ -6,7 +6,12 @@
  * and Embedded Google Earth 3D Satellite Explorer.
  */
 
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
 export function renderDashboardHtml({ activeTunnelsCount = 0, serverHost = 'localhost:8080', version = '3.0.0', stats = {}, serverGeo = {} }) {
+  serverHost = escapeHtml(serverHost);
   const uptime = stats.startTime ? Math.floor((Date.now() - stats.startTime) / 1000) : 0;
   const uptimeStr = `${Math.floor(uptime/3600)}h ${Math.floor((uptime%3600)/60)}m ${uptime%60}s`;
   const initialAddress = serverGeo?.address || (serverGeo?.city ? `${serverGeo.city}, ${serverGeo.country}` : 'Resolving physical location...');
@@ -1783,7 +1788,7 @@ export function renderDashboardHtml({ activeTunnelsCount = 0, serverHost = 'loca
         <div class="triangulation-flow-bar">
           <span class="tri-leg" style="color:var(--green);">💻 PC</span>
           <span class="tri-arrow">──►</span>
-          <span class="tri-leg" style="color:var(--gold);">☁️ RENDER</span>
+          <span class="tri-leg" style="color:var(--gold);">☁️ RELAY</span>
           <span class="tri-arrow">──►</span>
           <span class="tri-leg" style="color:var(--magenta);">📱 WEB</span>
           <button onclick="focusTriangulationView()" style="background:rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.2); color:#fff; font-family:var(--font-code); font-size:0.55rem; padding:0.1rem 0.35rem; border-radius:3px; cursor:pointer;">FOCUS 🔺</button>
@@ -3780,10 +3785,11 @@ export function renderDashboardHtml({ activeTunnelsCount = 0, serverHost = 'loca
     // DATA SYNC & HUD UPDATES
     // ═══════════════════════════════════════════════════════════════════
     let lastGraphData = null;
+    let browserGeo = null; // GPS fix, once the visitor shares one
 
     async function fetchTelemetry() {
       try {
-        const res = await fetch('/api/telemetry');
+        const res = await fetch('/api/telemetry' + (browserGeo ? '?lat=' + browserGeo.lat + '&lon=' + browserGeo.lon : ''));
         if (!res.ok) return;
         const data = await res.json();
         updateNetworkGraph(data);
@@ -3809,18 +3815,18 @@ export function renderDashboardHtml({ activeTunnelsCount = 0, serverHost = 'loca
         <div class="port-modal-row" style="border-left: 3px solid var(--gold);">
           <div style="display:flex; flex-direction:column; gap:0.2rem;">
             <div style="display:flex; align-items:center; gap:0.5rem;">
-              <span style="font-family:var(--font-display); font-weight:700; color:var(--gold); font-size:0.85rem;">ONRENDER SERVER HUB</span>
+              <span style="font-family:var(--font-display); font-weight:700; color:var(--gold); font-size:0.85rem;">RELAY SERVER HUB</span>
               <span class="port-open-badge" style="border-color:var(--gold); color:var(--gold); background:rgba(255,183,0,0.1);">● PORT :\${relayPort} OPEN</span>
             </div>
             <div style="font-family:var(--font-code); font-size:0.72rem; color:var(--text-muted);">
               HOST: 0.0.0.0:\${relayPort} // PROTO: HTTP/1.1, WebSocket, Raw TCP
             </div>
             <div style="font-size:0.68rem; color:#78909c;">
-              📍 \${lastGraphData?.triangulation?.renderServer?.location?.address || 'Render Cloud Datacenter, San Francisco, California, US'}
+              📍 \${lastGraphData?.triangulation?.renderServer?.location?.address || 'Cloud Datacenter'}
             </div>
           </div>
           <div style="display:flex; gap:0.4rem;">
-            <button class="btn-action" onclick="focusRenderServer(); closePortsModal();" style="border-color:var(--gold); color:var(--gold);">FOCUS RENDER</button>
+            <button class="btn-action" onclick="focusRenderServer(); closePortsModal();" style="border-color:var(--gold); color:var(--gold);">FOCUS RELAY</button>
           </div>
         </div>
       \`;
@@ -3870,8 +3876,20 @@ export function renderDashboardHtml({ activeTunnelsCount = 0, serverHost = 'loca
       playSelectSound();
     }
 
+    // A proxy can hide the public address from the relay; the browser always knows it
+    function useBrowserOrigin(data) {
+      const relay = data.triangulation?.renderServer || data.server;
+      if (relay) relay.host = location.host;
+      const projects = [data.projects, data.hostPc?.projects, data.triangulation?.hostPc?.projects];
+      projects.flat().forEach((p) => {
+        if (p) p.publicUrl = location.origin + p.subpathUrl;
+      });
+    }
+    document.getElementById('cli-cmd-text').innerText = 'switcher-tunnel 3000 --server ' + location.origin;
+
     function updateNetworkGraph(data) {
       if (!data) return;
+      useBrowserOrigin(data);
       lastGraphData = data;
 
       const hostPcData = data.triangulation?.hostPc || data.hostPc || {};
@@ -3929,7 +3947,7 @@ export function renderDashboardHtml({ activeTunnelsCount = 0, serverHost = 'loca
         country: pcLoc.country || 'India',
         address: pcLoc.address || (pcLoc.city + ', ' + pcLoc.country),
         coords: pcLoc.lat.toFixed(4) + '°, ' + pcLoc.lon.toFixed(4) + '°',
-        route: 'switcher-tunnel.bat ──► Onrender Server',
+        route: 'switcher-tunnel.bat ──► Relay Server',
         isp: pcLoc.isp || 'Host PC Internet / Airtel',
         lat: pcLoc.lat,
         lon: pcLoc.lon,
@@ -3941,23 +3959,23 @@ export function renderDashboardHtml({ activeTunnelsCount = 0, serverHost = 'loca
       nodesGroup.add(pcPin);
       activeNodes.push(pcPin);
 
-      // ─── 2. NODE 2: ONRENDER SERVER (CLOUD RELAY) ───
+      // ─── 2. NODE 2: RELAY SERVER (CLOUD RELAY) ───
       const renderLoc = renderServerData.location || { lat: 50.1109, lon: 8.6821, city: 'Frankfurt', country: 'Germany' };
       const renderPos = latLonToVector3(renderLoc.lat, renderLoc.lon);
-      const renderPin = createPin(renderPos, '#ffd600', true, '☁️ ONRENDER RELAY (:8080)');
+      const renderPin = createPin(renderPos, '#ffd600', true, '☁️ CLOUD RELAY (:8080)');
       renderPin.userData.nodeData = {
-        name: 'ONRENDER SERVER // CLOUD RELAY',
+        name: 'RELAY SERVER // CLOUD RELAY',
         nodeType: 'render_server',
         role: 'render_server',
-        host: renderServerData.host || 'switcher-tunnel.onrender.com',
+        host: renderServerData.host || location.host,
         localPort: renderServerData.port || 8080,
         ip: renderServerData.ip || '216.24.57.1',
         city: renderLoc.city || 'Frankfurt',
         country: renderLoc.country || 'Germany',
         address: renderLoc.address || (renderLoc.city + ', ' + renderLoc.country),
         coords: renderLoc.lat.toFixed(4) + '°, ' + renderLoc.lon.toFixed(4) + '°',
-        route: 'https://' + (renderServerData.host || 'switcher-tunnel.onrender.com'),
-        isp: renderLoc.isp || 'Render Cloud Infrastructure (AWS eu-central-1)',
+        route: 'https://' + (renderServerData.host || location.host),
+        isp: renderLoc.isp || 'Cloud Infrastructure',
         lat: renderLoc.lat,
         lon: renderLoc.lon,
         isServer: true,
@@ -3993,9 +4011,9 @@ export function renderDashboardHtml({ activeTunnelsCount = 0, serverHost = 'loca
       activeNodes.push(webPin);
 
       // ─── 4. TRIANGULATING NETWORK ARCS ───
-      // Leg 1: switcher-tunnel location -> onrender server location (Uplink)
+      // Leg 1: switcher-tunnel location -> relay server location (Uplink)
       const arc1 = createBezierArc(pcPos, renderPos, '#00e676', 'pc-to-render');
-      // Leg 2: onrender server location -> client web location (Downlink)
+      // Leg 2: relay server location -> client web location (Downlink)
       const arc2 = createBezierArc(renderPos, webPos, '#ffd600', 'render-to-web');
       // Leg 3: client web location -> switcher-tunnel location (Triangulation Loop)
       const arc3 = createBezierArc(webPos, pcPos, '#ff007f', 'web-to-pc');
@@ -4043,7 +4061,7 @@ export function renderDashboardHtml({ activeTunnelsCount = 0, serverHost = 'loca
         </div>
         <div class="tunnel-geo">
           <span>📍 \${pcLoc.city}, \${pcLoc.country}</span>
-          <span class="tri-dist-tag">⚡ \${pcPin.userData.nodeData.distToRender} km to Render</span>
+          <span class="tri-dist-tag">⚡ \${pcPin.userData.nodeData.distToRender} km to Relay</span>
         </div>
         \${projectsHtml}
         <div class="tunnel-actions">
@@ -4056,14 +4074,14 @@ export function renderDashboardHtml({ activeTunnelsCount = 0, serverHost = 'loca
       };
       tunnelListEl.appendChild(cardPc);
 
-      // Card 2: ONRENDER SERVER (CLOUD RELAY)
+      // Card 2: RELAY SERVER (CLOUD RELAY)
       const cardRender = document.createElement('div');
       cardRender.className = 'tunnel-card';
       cardRender.style.borderLeftColor = '#ffd600';
       cardRender.innerHTML = \`
         <div class="tunnel-header">
           <div style="display:flex; align-items:center; gap:0.45rem;">
-            <span class="tunnel-id" style="color:#ffd600;">☁️ ONRENDER SERVER</span>
+            <span class="tunnel-id" style="color:#ffd600;">☁️ RELAY SERVER</span>
             <span class="port-open-badge" style="border-color:#ffd600; color:#ffd600;">CLOUD RELAY</span>
           </div>
           <span class="tunnel-proto">CORE HUB</span>
@@ -4076,7 +4094,7 @@ export function renderDashboardHtml({ activeTunnelsCount = 0, serverHost = 'loca
           <span class="tri-dist-tag">⚡ \${renderPin.userData.nodeData.distToWeb} km to Web</span>
         </div>
         <div class="tunnel-actions" style="margin-top:0.45rem;">
-          <button class="btn-action" onclick="focusNode(activeNodes[1])">FOCUS RENDER</button>
+          <button class="btn-action" onclick="focusNode(activeNodes[1])">FOCUS RELAY</button>
           <button class="btn-action btn-tracert-action" onclick="runNodeTracert('render-server')">TRACERT</button>
         </div>
       \`;
@@ -4161,6 +4179,7 @@ export function renderDashboardHtml({ activeTunnelsCount = 0, serverHost = 'loca
             const res = await fetch('/api/client-geo?lat=' + lat + '&lon=' + lon);
             const d = await res.json();
             if (d.success) {
+              browserGeo = { lat, lon };
               playBeep(880, 0.15, 'sine');
               fetchTelemetry();
             }
@@ -4584,55 +4603,75 @@ export function renderDashboardHtml({ activeTunnelsCount = 0, serverHost = 'loca
     const wsUrl = \`\${proto}//\${location.host}/switcher-control?client=web-dashboard\`;
     let ws = null;
     let pingStart = 0;
+    let reconnectTimer = null;
 
     function connectLiveStream() {
-      try {
-        ws = new WebSocket(wsUrl);
-        ws.binaryType = 'arraybuffer';
+      clearTimeout(reconnectTimer);
+      if (document.hidden || ws) return;
 
-        ws.onopen = () => {
-          addTickerEvent('[WS_STREAM] REAL-TIME RELAY TELEMETRY LINKED');
-          setInterval(() => {
-            if (ws.readyState === WebSocket.OPEN) {
-              pingStart = performance.now();
-              ws.send(JSON.stringify({ t: 1, ts: Date.now() }));
-            }
-          }, 2500);
-        };
+      const socket = new WebSocket(wsUrl);
+      let pingTimer = null;
+      ws = socket;
+      socket.binaryType = 'arraybuffer';
 
-        ws.onmessage = (evt) => {
-          if (typeof evt.data === 'string') {
-            try {
-              const msg = JSON.parse(evt.data);
-              if (msg.type === 'GRAPH_UPDATE') {
-                updateNetworkGraph(msg);
-                playBeep(980, 0.05, 'sine');
-                addTickerEvent(\`[NODE_SYNC] NETWORK GRAPH UPDATED // \${msg.tunnelsCount} ACTIVE\`);
-                return;
-              }
-            } catch {}
+      socket.onopen = () => {
+        addTickerEvent('[WS_STREAM] REAL-TIME RELAY TELEMETRY LINKED');
+        fetchTelemetry(); // Catch up on anything missed while disconnected
+        pingTimer = setInterval(() => {
+          if (socket.readyState === WebSocket.OPEN) {
+            pingStart = performance.now();
+            socket.send(JSON.stringify({ t: 1, ts: Date.now() }));
           }
-          const rtt = Math.round(performance.now() - pingStart);
-          document.getElementById('hud-ping').innerText = rtt + ' ms';
-        };
+        }, 2500);
+      };
 
-        ws.onclose = () => {
-          setTimeout(connectLiveStream, 3500);
-        };
-      } catch (e) {
-        setTimeout(connectLiveStream, 5000);
-      }
+      socket.onmessage = (evt) => {
+        if (typeof evt.data === 'string') {
+          try {
+            const msg = JSON.parse(evt.data);
+            if (msg.type === 'GRAPH_UPDATE') {
+              if (browserGeo) fetchTelemetry();
+              else updateNetworkGraph(msg);
+              playBeep(980, 0.05, 'sine');
+              addTickerEvent(\`[NODE_SYNC] NETWORK GRAPH UPDATED // \${msg.tunnelsCount} ACTIVE\`);
+              return;
+            }
+          } catch {}
+        }
+        const rtt = Math.round(performance.now() - pingStart);
+        document.getElementById('hud-ping').innerText = rtt + ' ms';
+      };
+
+      socket.onclose = () => {
+        clearInterval(pingTimer);
+        if (ws === socket) ws = null;
+        if (!document.hidden) reconnectTimer = setTimeout(connectLiveStream, 3500);
+      };
     }
+
+    // A background tab holds no connection, so the relay can go idle
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        clearTimeout(reconnectTimer);
+        if (ws) ws.close();
+        ws = null;
+      } else {
+        connectLiveStream();
+      }
+    });
 
     fetchTelemetry();
     connectLiveStream();
-    setInterval(fetchTelemetry, 3500);
+    // Updates are pushed over the socket; poll only while it is down
+    setInterval(() => {
+      if (!document.hidden && ws?.readyState !== WebSocket.OPEN) fetchTelemetry();
+    }, 5000);
 
     // Initial Live Satellites Orbit Fetch & Recurring Telemetry Refresh
     if (typeof loadLiveSatellites === 'function') {
       loadLiveSatellites('all');
       setInterval(() => {
-        loadLiveSatellites(currentSatCategory);
+        if (!document.hidden) loadLiveSatellites(currentSatCategory);
       }, 120000);
     }
   </script>
@@ -4641,6 +4680,8 @@ export function renderDashboardHtml({ activeTunnelsCount = 0, serverHost = 'loca
 }
 
 export function renderNotFoundHtml({ requestedId = 'unknown', serverHost = 'localhost:8080' }) {
+  requestedId = escapeHtml(requestedId);
+  serverHost = escapeHtml(serverHost);
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -4680,7 +4721,8 @@ export function renderNotFoundHtml({ requestedId = 'unknown', serverHost = 'loca
   <div class="box">
     <h2>TUNNEL OFFLINE</h2>
     <p>Tunnel <code>${requestedId}</code> is not connected to this relay.</p>
-    <div class="cmd">switcher-tunnel 3000 --subdomain ${requestedId} --server https://${serverHost}</div>
+    <div class="cmd">switcher-tunnel 3000 --subdomain ${requestedId} --server <span id="relay-url">https://${serverHost}</span></div>
+    <script>document.getElementById('relay-url').textContent = location.origin;</script>
     <a href="/" class="back-btn">← RETURN TO GOOGLE EARTH 3D MAP</a>
   </div>
 </body>

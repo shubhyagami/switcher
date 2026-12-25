@@ -188,6 +188,20 @@ export async function resolveIpGeo(ip, fallbackSeed = '') {
 let cachedRenderGeo = null;
 let cachedHostPcGeo = null;
 let cachedWebClientGeo = null;
+let runsInCloud = Boolean(process.env.RENDER);
+
+/** Pins the relay's own location when the hosting platform already knows it. */
+export function setCloudServerGeo(geo) {
+  runsInCloud = true;
+  cachedRenderGeo = {
+    isLocal: false,
+    isSimulated: false,
+    isServer: true,
+    role: 'render_server',
+    label: 'RELAY SERVER // CLOUD RELAY',
+    ...geo
+  };
+}
 
 /**
  * Resolves the Onrender Relay Server geographic coordinates (Render Cloud Hub)
@@ -207,7 +221,7 @@ export async function getServerGeo(serverHost = '') {
           ...geo,
           isServer: true,
           role: 'render_server',
-          label: 'ONRENDER SERVER // CLOUD RELAY',
+          label: 'RELAY SERVER // CLOUD RELAY',
           host: serverHost || process.env.RENDER_EXTERNAL_HOSTNAME || 'switcher-one.onrender.com'
         };
         return cachedRenderGeo;
@@ -226,7 +240,7 @@ export async function getServerGeo(serverHost = '') {
         address: geo.address || 'Render Anycast Cloud Datacenter, San Francisco, CA, USA',
         isServer: true,
         role: 'render_server',
-        label: 'ONRENDER SERVER // CLOUD RELAY',
+        label: 'RELAY SERVER // CLOUD RELAY',
         host: serverHost || 'switcher-one.onrender.com'
       };
       return cachedRenderGeo;
@@ -248,7 +262,7 @@ export async function getServerGeo(serverHost = '') {
     isSimulated: false,
     isServer: true,
     role: 'render_server',
-    label: 'ONRENDER SERVER // CLOUD RELAY',
+    label: 'RELAY SERVER // CLOUD RELAY',
     host: serverHost || 'switcher-one.onrender.com'
   };
   return cachedRenderGeo;
@@ -274,8 +288,8 @@ export async function getHostPcGeo(clientIp = '') {
   // If already cached with a real IP, return it
   if (cachedHostPcGeo && !isPrivateIp(cachedHostPcGeo.ip)) return cachedHostPcGeo;
 
-  // If running locally on PC (not on Render cloud), detect this PC's public IP
-  if (!process.env.RENDER) {
+  // If running locally on PC (not in the cloud), detect this PC's public IP
+  if (!runsInCloud) {
     try {
       const ipObj = await fetchJson('https://api.ipify.org?format=json', 3000);
       if (ipObj && ipObj.ip && !isPrivateIp(ipObj.ip)) {

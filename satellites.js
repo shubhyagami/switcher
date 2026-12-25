@@ -408,8 +408,10 @@ export async function getSatellitesList({ group = 'all', search = '', limit = 50
  */
 export async function getSatellitesStats() {
   const stats = { total: 0, byCategory: {} };
-  for (const key of Object.keys(SATELLITE_GROUPS)) {
-    const list = await fetchCelesTrakGroup(key);
+  const keys = Object.keys(SATELLITE_GROUPS);
+  const lists = await Promise.all(keys.map(fetchCelesTrakGroup));
+  for (const [i, key] of keys.entries()) {
+    const list = lists[i];
     stats.byCategory[key] = list.length;
     stats.total += list.length;
   }

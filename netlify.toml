@@ -1,0 +1,13 @@
+[build]
+  # Static files win over the server, so never publish the repository root
+  publish = "public"
+
+[build.environment]
+  NODE_VERSION = "24"
+
+[server]
+  region = "cmh"
+
+[server.scale]
+  # Tunnels live in memory: every client and visitor must reach the same instance
+  max = 1

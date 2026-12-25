@@ -37,8 +37,8 @@ import {
   hrtMs
 } from './protocol.js';
 import { renderDashboardHtml, renderNotFoundHtml } from './dashboard.js';
-import { resolveIpGeo, getServerGeo, getHostPcGeo, getWebClientGeo, calcDistanceKm, getNextClientColor } from './geoip.js';
-import { runTracert } from './traceroute.js';
+import { getServerGeo, getHostPcGeo, getWebClientGeo, calcDistanceKm, getNextClientColor } from './geoip.js';
+import { runTracert, isValidTraceTarget } from './traceroute.js';
 import { getSatellitesList, getSatellitesStats } from './satellites.js';
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
@@ -53,17 +53,53 @@ const tunnels = new Map();
 // Client sessions: Map<sessionId, SessionEntry>
 const sessions = new Map();
 
-// Connected Web Dashboard sockets for live 3D Earth updates
-const dashboardSockets = new Set();
+// Connected Web Dashboard sockets for live 3D Earth updates: Map<ws, { host, proto, ip }>
+const dashboardSockets = new Map();
+
+function getClientIp(req) {
+  return req.headers['x-nf-client-connection-ip'] ||
+    req.headers['cf-connecting-ip'] ||
+    req.headers['x-forwarded-for']?.split(',')[0].trim() ||
+    req.socket.remoteAddress;
+}
+
+function getRequestProto(req) {
+  const forwarded = req.headers['x-forwarded-proto']?.split(',')[0].trim();
+  if (forwarded) return forwarded === 'https' ? 'https' : 'http';
+  if (req.headers['x-forwarded-ssl'] === 'on') return 'https';
+  // Netlify terminates TLS for every deployed site
+  const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(:|$)/.test(req.headers.host || '');
+  return req.headers['x-nf-client-connection-ip'] && !isLocal ? 'https' : 'http';
+}
+
+// Project details come from unauthenticated clients and end up in dashboard markup
+function toDisplayText(value) {
+  return String(value ?? '').replace(/[<>"'`&\\]/g, '').slice(0, 80);
+}
+
+/** Ends a request that the tunnel client can no longer answer. */
+function failPending(session, reqId, message) {
+  const pending = session.pendingRequests.get(reqId);
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  session.pendingRequests.delete(reqId);
+  if (!pending.res.headersSent) {
+    pending.res.writeHead(502, { 'content-type': 'text/plain' });
+    pending.res.end(message);
+  } else if (!pending.res.writableEnded) {
+    // Headers are already out: abort so the browser sees a truncated response, not a hang
+    pending.res.destroy();
+  }
+}
 
 /**
  * Constructs the 3-point Triangulation Network Telemetry:
  *  1. SWITCHER-TUNNEL (Host PC running switcher-tunnel.bat)
- *  2. ONRENDER SERVER (Cloud Relay Server hosting the relay)
+ *  2. RELAY SERVER (Cloud Relay Server hosting the relay)
  *  3. CLIENT WEB LOCATION (Web browser user viewing the dashboard)
  * And the 3-way triangulating network lines connecting them!
  */
-async function buildTriangulationTelemetry(host, visitorIp = '', customGeo = null) {
+async function buildTriangulationTelemetry(host, visitorIp = '', customGeo = null, proto = 'http') {
   const renderGeo = await getServerGeo(host);
 
   // Find primary client session if connected
@@ -83,10 +119,10 @@ async function buildTriangulationTelemetry(host, visitorIp = '', customGeo = nul
   for (const [tid, route] of tunnels) {
     hostProjects.push({
       tunnelId: tid,
-      projectName: route.project?.name || tid,
-      localPort: route.project?.port || 3000,
-      proto: route.proto || 'http',
-      publicUrl: `http://${host}/t/${tid}/`,
+      projectName: toDisplayText(route.project?.name) || tid,
+      localPort: parseInt(route.project?.port, 10) || 3000,
+      proto: toDisplayText(route.proto) || 'http',
+      publicUrl: `${proto}://${host}/t/${tid}/`,
       subpathUrl: `/t/${tid}/`,
       color: route.color || '#00f0ff'
     });
@@ -112,12 +148,12 @@ async function buildTriangulationTelemetry(host, visitorIp = '', customGeo = nul
     distanceToRenderKm: distPcToRender
   };
 
-  // Node 2: Onrender Server (Cloud Relay Hub)
+  // Node 2: Relay Server (Cloud Relay Hub)
   const renderServerNode = {
     id: 'render-server',
     nodeType: 'render_server',
-    name: 'ONRENDER SERVER // CLOUD RELAY',
-    host: host || 'switcher-tunnel.onrender.com',
+    name: 'RELAY SERVER // CLOUD RELAY',
+    host,
     port: PORT,
     ip: renderGeo.ip,
     location: renderGeo,
@@ -142,8 +178,8 @@ async function buildTriangulationTelemetry(host, visitorIp = '', customGeo = nul
   };
 
   // 3 Triangulating Arcs (Closed Triangulation Circuit)
-  // Leg 1: switcher-tunnel -> onrender server (Uplink)
-  // Leg 2: onrender server -> client web location (Downlink)
+  // Leg 1: switcher-tunnel -> relay server (Uplink)
+  // Leg 2: relay server -> client web location (Downlink)
   // Leg 3: client web location -> switcher-tunnel (Triangulation Mesh Loop)
   const arcList = [
     {
@@ -152,9 +188,9 @@ async function buildTriangulationTelemetry(host, visitorIp = '', customGeo = nul
       fromId: 'host-pc',
       toId: 'render-server',
       from: { lat: hostPcGeo.lat, lon: hostPcGeo.lon, city: hostPcGeo.city, country: hostPcGeo.country, label: 'SWITCHER-TUNNEL (PC)' },
-      to: { lat: renderGeo.lat, lon: renderGeo.lon, city: renderGeo.city, country: renderGeo.country, label: 'ONRENDER SERVER' },
+      to: { lat: renderGeo.lat, lon: renderGeo.lon, city: renderGeo.city, country: renderGeo.country, label: 'RELAY SERVER' },
       color: '#00e676',
-      label: 'UPLINK: SWITCHER-TUNNEL ──► ONRENDER SERVER',
+      label: 'UPLINK: SWITCHER-TUNNEL ──► RELAY SERVER',
       distanceKm: distPcToRender
     },
     {
@@ -162,10 +198,10 @@ async function buildTriangulationTelemetry(host, visitorIp = '', customGeo = nul
       type: 'downlink',
       fromId: 'render-server',
       toId: 'web-client',
-      from: { lat: renderGeo.lat, lon: renderGeo.lon, city: renderGeo.city, country: renderGeo.country, label: 'ONRENDER SERVER' },
+      from: { lat: renderGeo.lat, lon: renderGeo.lon, city: renderGeo.city, country: renderGeo.country, label: 'RELAY SERVER' },
       to: { lat: webClientGeo.lat, lon: webClientGeo.lon, city: webClientGeo.city, country: webClientGeo.country, label: 'CLIENT WEB' },
       color: '#ffd600',
-      label: 'DOWNLINK: ONRENDER SERVER ──► CLIENT WEB',
+      label: 'DOWNLINK: RELAY SERVER ──► CLIENT WEB',
       distanceKm: distRenderToWeb
     },
     {
@@ -195,7 +231,7 @@ async function buildTriangulationTelemetry(host, visitorIp = '', customGeo = nul
     projects: hostProjects,
     tunnelsCount: hostProjects.length,
     openPorts: [
-      { type: 'relay', port: PORT, label: 'ONRENDER SERVER HUB', proto: 'http/tcp', status: 'listening', host },
+      { type: 'relay', port: PORT, label: 'RELAY SERVER HUB', proto: 'http/tcp', status: 'listening', host },
       ...hostProjects.map(p => ({
         type: 'client',
         tunnelId: p.tunnelId,
@@ -222,19 +258,16 @@ async function buildTriangulationTelemetry(host, visitorIp = '', customGeo = nul
  */
 async function broadcastDashboardUpdate() {
   if (dashboardSockets.size === 0) return;
-  const host = process.env.HOST || (HOST === '0.0.0.0' ? `localhost:${PORT}` : `${HOST}:${PORT}`);
-  const telemetry = await buildTriangulationTelemetry(host);
-
-  const payload = JSON.stringify({
-    type: 'GRAPH_UPDATE',
-    ...telemetry
-  });
-
-  for (const clientWs of dashboardSockets) {
-    if (clientWs.readyState === WebSocket.OPEN) {
-      try { clientWs.send(payload); } catch {}
+  await Promise.all([...dashboardSockets].map(async ([clientWs, viewer]) => {
+    try {
+      const telemetry = await buildTriangulationTelemetry(viewer.host, viewer.ip, null, viewer.proto);
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify({ type: 'GRAPH_UPDATE', ...telemetry }));
+      }
+    } catch (err) {
+      console.error('[STARK RELAY] Dashboard update failed:', err.message);
     }
-  }
+  }));
 }
 
 // Global telemetry
@@ -291,7 +324,7 @@ function resolveTunnel(req) {
 
   // 4. Subdomain: :tunnelId.domain.com
   const parts = host.split('.');
-  if (parts.length >= 3) {
+  if (parts.length >= 3 && !/\.(netlify\.app|onrender\.com)(:\d+)?$/i.test(host)) {
     const sub = parts[0].toLowerCase();
     if (sub !== 'www' && sub !== 'switcher' && tunnels.has(sub)) {
       return { id: sub, path: url, mode: 'subdomain' };
@@ -331,7 +364,19 @@ const server = http.createServer({
   keepAlive: true,
   keepAliveTimeout: 65000,
   maxHeaderSize: 32768
-}, async (req, res) => {
+}, (req, res) => {
+  handleRequest(req, res).catch((err) => {
+    console.error('[STARK RELAY] Request failed:', err);
+    if (!res.headersSent) {
+      res.writeHead(500, { 'content-type': 'text/plain' });
+      res.end('Switcher Tunnel: Internal relay error');
+    } else {
+      res.destroy();
+    }
+  });
+});
+
+async function handleRequest(req, res) {
   // Disable Nagle's algorithm for instant packet dispatch
   if (req.socket.setNoDelay) req.socket.setNoDelay(true);
 
@@ -345,8 +390,7 @@ const server = http.createServer({
 
   // Telemetry & Spatial Network Graph API for 3D Globe HUD (Triangulation Network)
   if (req.url?.startsWith('/api/telemetry') || req.url?.startsWith('/api/network-nodes')) {
-    const visitorIp = req.headers['cf-connecting-ip'] ||
-      (req.headers['x-forwarded-for'] ? req.headers['x-forwarded-for'].split(',')[0].trim() : req.socket.remoteAddress);
+    const visitorIp = getClientIp(req);
 
     let customGeo = null;
     try {
@@ -360,7 +404,7 @@ const server = http.createServer({
       }
     } catch {}
 
-    const telemetry = await buildTriangulationTelemetry(host, visitorIp, customGeo);
+    const telemetry = await buildTriangulationTelemetry(host, visitorIp, customGeo, getRequestProto(req));
     res.writeHead(200, {
       'content-type': 'application/json',
       'cache-control': 'no-store',
@@ -377,14 +421,13 @@ const server = http.createServer({
       const lon = parseFloat(u.searchParams.get('lon'));
       const city = u.searchParams.get('city') || 'Browser GPS';
       const country = u.searchParams.get('country') || 'Detected Location';
-      const visitorIp = req.headers['cf-connecting-ip'] ||
-        (req.headers['x-forwarded-for'] ? req.headers['x-forwarded-for'].split(',')[0].trim() : req.socket.remoteAddress);
+      const visitorIp = getClientIp(req);
 
       let customGeo = null;
       if (!isNaN(lat) && !isNaN(lon)) {
         customGeo = { lat, lon, city, country };
       }
-      const telemetry = await buildTriangulationTelemetry(host, visitorIp, customGeo);
+      const telemetry = await buildTriangulationTelemetry(host, visitorIp, customGeo, getRequestProto(req));
       broadcastDashboardUpdate();
       res.writeHead(200, {
         'content-type': 'application/json',
@@ -451,8 +494,8 @@ const server = http.createServer({
         target = hostPcGeo.ip || '106.219.132.148';
         targetName = 'SWITCHER-TUNNEL // HOST PC';
       } else if (target === 'render-server') {
-        target = '216.24.57.1';
-        targetName = 'ONRENDER SERVER // CLOUD RELAY';
+        target = (await getServerGeo(host)).ip;
+        targetName = 'RELAY SERVER // CLOUD RELAY';
       } else if (target === 'web-client') {
         target = '82.165.197.1';
         targetName = 'CLIENT WEB // BROWSER VISITOR';
@@ -460,6 +503,11 @@ const server = http.createServer({
         const route = tunnels.get(target.toLowerCase());
         target = route.session?.clientIp || '127.0.0.1';
         targetName = route.project?.name || target;
+      }
+
+      if (!isValidTraceTarget(target)) {
+        res.writeHead(400, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
+        return res.end(JSON.stringify({ error: 'Target must be an IP address or hostname' }));
       }
 
       const traceResult = await runTracert(target);
@@ -511,12 +559,7 @@ const server = http.createServer({
         // Evict any pending requests for this tunnel
         for (const [reqId, pending] of session.pendingRequests) {
           if (pending.tunnelId === targetTunnelId) {
-            clearTimeout(pending.timer);
-            if (!pending.res.headersSent) {
-              pending.res.writeHead(502, { 'content-type': 'text/plain' });
-              pending.res.end('Switcher Tunnel: Tunnel closed remotely from web');
-            }
-            session.pendingRequests.delete(reqId);
+            failPending(session, reqId, 'Switcher Tunnel: Tunnel closed remotely from web');
           }
         }
         // If session has no more tunnels left, or terminateClient is true, close session cleanly
@@ -617,8 +660,8 @@ const server = http.createServer({
 
   // Prepare forwarded headers (Special care for Guacamole, auth cookies, and base paths)
   const fwdHeaders = { ...req.headers };
-  fwdHeaders['x-forwarded-for'] = req.socket.remoteAddress || '127.0.0.1';
-  fwdHeaders['x-forwarded-proto'] = req.headers['x-forwarded-proto'] || 'http';
+  fwdHeaders['x-forwarded-for'] = getClientIp(req) || '127.0.0.1';
+  fwdHeaders['x-forwarded-proto'] = getRequestProto(req);
   fwdHeaders['x-forwarded-host'] = host;
   fwdHeaders['x-tunnel-id'] = tunnelId;
   fwdHeaders['x-project-id'] = route.project ? route.project.name : tunnelId;
@@ -658,19 +701,30 @@ const server = http.createServer({
     }
   });
 
-  req.on('error', () => {
+  const forget = () => {
     clearTimeout(pending.timer);
     route.session.pendingRequests.delete(reqId);
-  });
-});
+  };
+  req.on('error', forget);
+  res.on('error', forget);
+  res.on('close', forget); // Browser went away, or the response finished
+}
 
 // ─── WebSocket Server: Control, App Proxies (Guacamole), and Raw TCP ───
 const wss = new WebSocketServer({ noServer: true });
 
 server.on('upgrade', (req, socket, head) => {
   if (socket.setNoDelay) socket.setNoDelay(true);
+  // Without a listener, a reset during the handshake would take the whole relay down
+  socket.on('error', () => socket.destroy());
 
-  const url = new URL(req.url || '/', `http://${req.headers.host}`);
+  let url;
+  try {
+    url = new URL(req.url || '/', `http://${req.headers.host}`);
+  } catch {
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+    return;
+  }
 
   // 1. Control Channel (Windows Client Registration)
   if (url.pathname === '/switcher-control') {
@@ -703,8 +757,7 @@ server.on('upgrade', (req, socket, head) => {
     }
   }
 
-  socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
-  socket.destroy();
+  socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
 });
 
 // ─── Control Channel Handler ──────────────────────────────────────
@@ -717,14 +770,26 @@ function handleControlConnection(ws, req, url) {
 
   // Real-time HUD Dashboard client
   if (url.searchParams.get('client') === 'web-dashboard') {
-    dashboardSockets.add(ws);
+    dashboardSockets.set(ws, {
+      host: req.headers.host || `localhost:${PORT}`,
+      proto: getRequestProto(req),
+      ip: getClientIp(req)
+    });
     ws.on('message', (data) => ws.send(data));
     ws.on('close', () => dashboardSockets.delete(ws));
     ws.on('error', () => dashboardSockets.delete(ws));
     return;
   }
 
-  ws.on('message', async (message, isBinary) => {
+  ws.on('message', (message, isBinary) => {
+    try {
+      handleMessage(message, isBinary);
+    } catch (err) {
+      console.error('[STARK RELAY] Bad message from tunnel client:', err.message);
+    }
+  });
+
+  function handleMessage(message, isBinary) {
     if (isBinary) {
       const buf = Buffer.isBuffer(message) ? message : Buffer.from(message);
       const msgType = buf[0];
@@ -792,28 +857,24 @@ function handleControlConnection(ws, req, url) {
       // ─── Multi-Project Registration ───
       case MSG.REGISTER: {
         const host = req.headers.host || `localhost:${PORT}`;
-        const secure = req.headers['x-forwarded-proto'] === 'https' || req.headers['x-forwarded-ssl'] === 'on';
-        const proto = secure ? 'https' : 'http';
+        const proto = getRequestProto(req);
 
-        const clientIp = req.headers['cf-connecting-ip'] ||
-          (req.headers['x-forwarded-for'] ? req.headers['x-forwarded-for'].split(',')[0].trim() : req.socket.remoteAddress);
-        const color = getNextClientColor();
-        const geo = await resolveIpGeo(clientIp, sessionId);
-
-        session = {
-          sessionId,
-          clientId: msg.clientId || null,
-          ws,
-          clientIp,
-          geo,
-          color,
-          connectedAt: Date.now(),
-          registeredTunnels: new Set(),
-          pendingRequests: new Map(),
-          wsProxies: new Map(),
-          tcpBridges: new Map()
-        };
-        sessions.set(sessionId, session);
+        const clientIp = getClientIp(req);
+        // A client may register again on the same connection to add projects
+        if (!session) {
+          session = {
+            sessionId,
+            clientId: msg.clientId || null,
+            ws,
+            clientIp,
+            connectedAt: Date.now(),
+            registeredTunnels: new Set(),
+            pendingRequests: new Map(),
+            wsProxies: new Map(),
+            tcpBridges: new Map()
+          };
+          sessions.set(sessionId, session);
+        }
 
         // Client can send a list of projects: [{ name, port, proto, subdomain }]
         // or a single requestedId for backwards compatibility
@@ -827,7 +888,7 @@ function handleControlConnection(ws, req, url) {
         const ackProjects = [];
 
         for (const p of rawProjects) {
-          let tid = (p.subdomain || p.name || genId()).toLowerCase().trim().replace(/[^a-z0-9_-]/g, '-');
+          let tid = String(p.subdomain || p.name || genId()).toLowerCase().trim().replace(/[^a-z0-9_-]/g, '-');
           if (!tid || tid.length < 2) tid = genId();
 
           // Static domain retention: If tunnel was previously registered by an old/dropped session,
@@ -843,12 +904,7 @@ function handleControlConnection(ws, req, url) {
               // Evict stale pending requests on the old session for this tunnel
               for (const [reqId, pending] of oldSession.pendingRequests) {
                 if (pending.tunnelId === tid) {
-                  clearTimeout(pending.timer);
-                  if (!pending.res.headersSent) {
-                    pending.res.writeHead(502, { 'content-type': 'text/plain' });
-                    pending.res.end('Switcher Tunnel: Reconnected with new session');
-                  }
-                  oldSession.pendingRequests.delete(reqId);
+                  failPending(oldSession, reqId, 'Switcher Tunnel: Reconnected with new session');
                 }
               }
 
@@ -863,14 +919,12 @@ function handleControlConnection(ws, req, url) {
           }
 
           const projectColor = getNextClientColor();
-          const projectGeo = geo.isLocal ? await resolveIpGeo(clientIp, tid) : geo;
 
           const route = {
             tunnelId: tid,
             project: { ...p, id: tid },
             session,
             color: projectColor,
-            geo: projectGeo,
             proto: p.proto || 'http'
           };
 
@@ -910,6 +964,8 @@ function handleControlConnection(ws, req, url) {
         if (!session) return;
         const pending = session.pendingRequests.get(msg.id);
         if (pending && !pending.res.headersSent) {
+          // The timeout covers waiting for a first response; streams may run longer
+          clearTimeout(pending.timer);
           const headers = decompressHeaders(msg.h || msg.headers || {});
           delete headers['connection'];
           delete headers['transfer-encoding'];
@@ -917,7 +973,7 @@ function handleControlConnection(ws, req, url) {
 
           // Subpath URL rewriting
           if (pending.mode === 'subpath') {
-            if (headers.location?.startsWith('/') && !headers.location.startsWith(`/t/${pending.tunnelId}/`) && headers.location !== `/t/${pending.tunnelId}`) {
+            if (headers.location?.startsWith('/') && !headers.location.startsWith('//') && !headers.location.startsWith(`/t/${pending.tunnelId}/`) && headers.location !== `/t/${pending.tunnelId}`) {
               headers.location = `/t/${pending.tunnelId}${headers.location}`;
             }
             // Cookie path rewrite & active tunnel persistence
@@ -933,7 +989,12 @@ function handleControlConnection(ws, req, url) {
             }
           }
 
-          pending.res.writeHead(msg.s || msg.statusCode || 200, msg.sm || '', headers);
+          try {
+            pending.res.writeHead(msg.s || msg.statusCode || 200, msg.sm || '', headers);
+          } catch {
+            failPending(session, msg.id, 'Switcher Tunnel: Invalid response from tunneled app');
+            break;
+          }
           pending.res.flushHeaders(); // Instant TTFB
           pending.headersSent = true;
         }
@@ -960,7 +1021,7 @@ function handleControlConnection(ws, req, url) {
         break;
       }
     }
-  });
+  }
 
   ws.on('close', () => {
     if (session) {
@@ -968,12 +1029,8 @@ function handleControlConnection(ws, req, url) {
       for (const tid of session.registeredTunnels) {
         tunnels.delete(tid);
       }
-      for (const [, p] of session.pendingRequests) {
-        clearTimeout(p.timer);
-        if (!p.res.headersSent) {
-          p.res.writeHead(502, { 'content-type': 'text/plain' });
-          p.res.end('Switcher Tunnel: Client disconnected');
-        }
+      for (const reqId of [...session.pendingRequests.keys()]) {
+        failPending(session, reqId, 'Switcher Tunnel: Client disconnected');
       }
       for (const [, s] of session.wsProxies) s.destroy();
       for (const [, b] of session.tcpBridges) b.close();
@@ -994,10 +1051,10 @@ function handleAppWsUpgrade(req, socket, head, route, rewrittenPath) {
   const protocols = req.headers['sec-websocket-protocol'] || null;
 
   const fwdHeaders = { ...req.headers };
-  fwdHeaders['x-forwarded-for'] = req.socket.remoteAddress || '127.0.0.1';
-  fwdHeaders['x-forwarded-proto'] = req.headers['x-forwarded-proto'] || 'https';
+  fwdHeaders['x-forwarded-for'] = getClientIp(req) || '127.0.0.1';
+  fwdHeaders['x-forwarded-proto'] = getRequestProto(req);
   fwdHeaders['x-forwarded-host'] = req.headers.host || '';
-  fwdHeaders['x-tunnel-id'] = route.project ? route.project.name : '';
+  fwdHeaders['x-tunnel-id'] = route.tunnelId;
 
   route.session.ws.send(encodeJson(MSG.WS_OPEN, {
     id: wsId,
@@ -1055,6 +1112,14 @@ function handleRawTcpBridge(tcpWs, session, tunnelId) {
   tcpWs.on('error', () => session.tcpBridges.delete(tcpId));
 }
 
+/** Closes every open WebSocket so clients reconnect at once instead of waiting for a timeout. */
+export function closeAllSockets(code = 1012, reason = 'Server restarting') {
+  for (const ws of wss.clients) ws.close(code, reason);
+  for (const [, session] of sessions) {
+    for (const [, socket] of session.wsProxies) socket.end();
+  }
+}
+
 // ─── Start Server ────────────────────────────────────────────────
 server.listen(PORT, HOST, () => {
   // Pre-fetch server geolocation in the background
@@ -1063,7 +1128,6 @@ server.listen(PORT, HOST, () => {
   console.log(`
   ╔═════════════════════════════════════════════════════════════════════╗
   ║  ⚡ SWITCHER TUNNEL RELAY v${VERSION} (STARK INDUSTRIES STACK)        ║
-  ║  Deploy Target: Render.com Web Service                              ║
   ║  Multi-Project: ENABLED (Host unlimited ports simultaneously)      ║
   ║  Protocols:     HTTP/1.1, WebSockets (Guacamole), Raw TCP           ║
   ║  Status:        ONLINE on http://${HOST}:${PORT}                        ║

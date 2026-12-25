@@ -8,7 +8,8 @@
     "start": "node index.js"
   },
   "dependencies": {
-    "ws": "^8.18.0"
+    "@netlify/server": "^0.2.4",
+    "ws": "^8.23.4"
   },
   "engines": {
     "node": ">=18.0.0"
