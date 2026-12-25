@@ -6,10 +6,17 @@
 
 import { spawn } from 'node:child_process';
 import os from 'node:os';
+import { isIP } from 'node:net';
 import { resolveIpGeo, isPrivateIp, getDeterministicHub } from './geoip.js';
 
 // Cache completed traceroutes to avoid redundant network overhead
 const tracertCache = new Map();
+
+/** Accepts IPs and hostnames only, so a target can never be read as a command-line flag. */
+export function isValidTraceTarget(target) {
+  return isIP(target) !== 0 ||
+    (target.length <= 253 && /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i.test(target));
+}
 
 /**
  * Runs native tracert and parses router hops in real-time
